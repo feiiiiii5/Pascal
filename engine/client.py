@@ -98,10 +98,19 @@ logger = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 6
 
-# Gateway statuses that prove a request was refused before dispatch
-# (nothing billed): release the reservation and fall through (#653).
-# 402 is deliberately absent — a durable refusal that retains.
-_PROVABLY_NOT_SENT_STATUSES = (400, 401, 403, 404, 429)
+# Gateway statuses that prove no billable completion was produced: release the
+# reservation and fall through to the next route (#653). 402 is deliberately
+# absent — a durable refusal that retains. 5xx is included because an upstream
+# failure never yields a billable completion, and retaining the reservation
+# would wedge recovery (a leftover `reserved` row fails cached_response).
+_NOT_SENT_STATUSES = (400, 401, 403, 404, 429)
+
+
+def _not_sent_status(status: object) -> bool:
+    """Whether a gateway status means nothing was billed for this request."""
+    if isinstance(status, bool) or not isinstance(status, int):
+        return False
+    return status in _NOT_SENT_STATUSES or 500 <= status <= 599
 
 # The cost basis of a spend settled without a verifiable usage report: the
 # conservative reservation maximum for that exact request, which bounds the
@@ -329,13 +338,13 @@ def _call_route(
                     )
                 except SpendAttemptUnsettled as exc:
                     if (
-                        exc.status_code not in _PROVABLY_NOT_SENT_STATUSES
+                        not _not_sent_status(exc.status_code)
                         or exc.not_sent_proof is None
                         or retry == MAX_ATTEMPTS - 1
                     ):
                         # Non-recoverable error, or max retries reached for this route
                         # If this was a provably-not-sent status on the last retry, try next route
-                        if exc.recoverable and exc.status_code in _PROVABLY_NOT_SENT_STATUSES and route_index < len(routes) - 1:
+                        if exc.recoverable and _not_sent_status(exc.status_code) and route_index < len(routes) - 1:
                             logger.warning(
                                 "route %s@%s provably-not-sent %s (%s) — trying next route",
                                 route.model, route.provider, exc.status_code, exc.not_sent_proof
@@ -1052,16 +1061,15 @@ def _call_budgeted_route(
             or not 100 <= status <= 599
         ):
             status = None
-        # A definitive gateway refusal (400/401/403/404/429) proves
-        # the request was refused before dispatch — nothing was
-        # billed. Release the reservation immediately so it never
-        # strands the job, and carry the proof on the exception for
-        # the caller's records (#653: 400/401/403 used to keep a
+        # A definitive gateway refusal (400/401/403/404/429) or an upstream
+        # failure (5xx) proves nothing was billed. Release the reservation
+        # immediately so it never strands the job, and carry the proof on the
+        # exception for the caller's records (#653: 400/401/403 used to keep a
         # `reserved` attempt no retry could ever settle or release).
         # A 402 (payment required) deliberately retains: it is a
         # durable refusal, not a transient retry signal.
         not_sent_proof = None
-        if status in _PROVABLY_NOT_SENT_STATUSES:
+        if _not_sent_status(status):
             not_sent_proof = _safe_provider_error_context(e)
             try:
                 budget.release(attempt_id, proof=not_sent_proof)
@@ -1584,7 +1592,7 @@ def chat(
         except SpendAttemptUnsettled as exc:
             # A provably-not-sent refusal releases the reservation;
             # fall back to the next route in the chain instead of halting.
-            if exc.recoverable and exc.status_code in _PROVABLY_NOT_SENT_STATUSES:
+            if exc.recoverable and _not_sent_status(exc.status_code):
                 logger.warning(
                     "route %s@%s provably-not-sent %s (%s) — trying next route",
                     route.model, route.provider, exc.status_code, exc.not_sent_proof

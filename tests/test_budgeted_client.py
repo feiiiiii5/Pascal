@@ -1517,7 +1517,6 @@ def test_restart_reconciliation_traceback_hides_provider_error_body(
     "status,headers",
     [
         (402, {}),
-        (500, {}),
         (307, {"location": "https://elsewhere.example/v1/chat/completions"}),
     ],
 )
@@ -3203,6 +3202,138 @@ def test_budgeted_definitive_4xx_falls_through_to_next_route(tmp_path, monkeypat
     assert attempts[-1]["state"] == "settled"
     assert all(a["state"] == "not_sent" for a in attempts[:-1])
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+
+
+@pytest.mark.parametrize("upstream_status", [500, 502, 503, 504])
+def test_budgeted_upstream_5xx_falls_through_to_next_route(
+    tmp_path, monkeypatch, upstream_status
+):
+    """An upstream 5xx produces no billable completion: release and fall
+    through. Retaining the reservation both blocked the local fallback and
+    wedged recovery via cached_response() (#653 sibling)."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery-5xx.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-5xx",
+        payload_sha256="c" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="d" * 40,
+        installation_id=1,
+        prompt_version="v7",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    bad_route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="bad-key",
+        models=("model-x",),
+    )
+    good_route = Route(
+        provider="local",
+        base_url="http://localhost:3001/v1",
+        api_key="local-key",
+        models=("auto",),
+    )
+    settings = Settings(
+        base_url=bad_route.base_url,
+        api_key=bad_route.api_key,
+        model=bad_route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=(bad_route, good_route),
+        max_blended_rate=10.0,
+    )
+    quote = _bound(completion_limit_parameter="max_completion_tokens")
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: None)
+
+    def respond(request):
+        if request.headers.get("authorization") == "Bearer bad-key":
+            return httpx2.Response(
+                upstream_status,
+                request=request,
+                json={"error": {"message": "upstream gateway failure"}},
+            )
+        return httpx2.Response(
+            200,
+            request=request,
+            json={
+                "id": "gen-5xx",
+                "model": "auto",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "[]"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 20,
+                    "total_tokens": 30,
+                },
+            },
+        )
+
+    default_client = openai.DefaultHttpxClient
+    monkeypatch.setattr(
+        openai,
+        "DefaultHttpxClient",
+        lambda **kwargs: default_client(
+            transport=cast(Any, httpx2.MockTransport(respond)), **kwargs
+        ),
+    )
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("model-x", "ProviderX", 0.0000015),
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "provider_cost_bounds", lambda *a, **kw: quote
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "direct_cost_bounds", lambda *a, **kw: quote
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "openrouter_inline_spend_facts", lambda *a, **kw: {}
+    )
+    monkeypatch.setattr(
+        client_mod.providers,
+        "get_generation_stats",
+        lambda *a, **kw: {
+            "id": "gen-5xx",
+            "model": "auto",
+            "provider_name": "librepool",
+            "total_cost": "0.0000005",
+            "tokens_prompt": 10,
+            "tokens_completion": 20,
+            "native_tokens_prompt": 10,
+            "native_tokens_completion": 20,
+        },
+    )
+
+    assert client_mod.chat(
+        [{"role": "user", "content": "hi"}], settings, "v7", budget=budget
+    ) == "[]"
+    attempts = store.spend_attempts(job.job_id)
+    assert attempts[-1]["state"] == "settled"
+    assert all(a["state"] == "not_sent" for a in attempts[:-1])
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+    # No leftover reservation: recovery is not wedged by the failed route.
+    assert budget.cached_response() == "[]"
+
+
+def test_not_sent_status_covers_upstream_failures_boundarily():
+    assert client_mod._not_sent_status(400)
+    assert client_mod._not_sent_status(429)
+    assert client_mod._not_sent_status(500)
+    assert client_mod._not_sent_status(599)
+    assert not client_mod._not_sent_status(600)
+    assert not client_mod._not_sent_status(499)
+    assert not client_mod._not_sent_status(402)
+    assert not client_mod._not_sent_status(None)
+    assert not client_mod._not_sent_status(True)
 
 
 def test_legacy_journal_fallback_accepts_suffixed_and_unsuffixed_canonical(monkeypatch):
